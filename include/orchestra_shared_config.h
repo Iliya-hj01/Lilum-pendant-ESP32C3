@@ -12,7 +12,7 @@ enum class OrchestraRole : uint8_t {
 // will be managed from a phone app and persisted in non-volatile storage.
 static constexpr uint16_t ORCHESTRA_GROUP_ID = 1;
 static constexpr uint16_t ORCHESTRA_DEVICE_ID = 2;
-static constexpr OrchestraRole ORCHESTRA_ROLE = OrchestraRole::Follower;  // Set to Master for the device that will control the animation and BLE advertising.
+static constexpr OrchestraRole ORCHESTRA_ROLE = OrchestraRole::Master;  // Set to Master for the device that will control the animation and BLE advertising.
 
 // Total number of players (devices) in the orchestra, including the master.
 static constexpr uint16_t ORCHESTRA_TOTAL_PLAYERS = 3;

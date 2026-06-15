@@ -50,6 +50,20 @@ static const uint8_t ZERO_CLAMP = 40;
 static bool g_white_mode = false;
 
 // ---------------------------------------------------------------------------
+// Music sequence override
+// ---------------------------------------------------------------------------
+// When active these hold the parameters supplied by the music_playback
+// scheduler. The override renders a single base animation and takes priority
+// over auto/manual/white modes (see led_engine_loop).
+static bool    s_music_override_active = false;
+static uint8_t s_music_ov_base       = LED_BASE_RAINBOW;
+static uint8_t s_music_ov_bpm        = 120;
+static uint8_t s_music_ov_brightness = 150;
+static uint8_t s_music_ov_hue        = 0;
+static uint8_t s_music_ov_palette    = 0;   // forward-looking; hue is primary
+static uint8_t s_music_ov_direction  = 0;
+
+// ---------------------------------------------------------------------------
 // Mapping arrays  (operate on the 27 animation LEDs)
 // ---------------------------------------------------------------------------
 #define NUM_LEDS_MAP1 3
@@ -512,6 +526,158 @@ static void mSinelon() {
 }
 
 // ---------------------------------------------------------------------------
+// Music-mode parameterized renders
+// ---------------------------------------------------------------------------
+// These mirror the visual character of the auto patterns but accept tempo
+// (bpm), base color (hue), output brightness and direction as parameters so a
+// song sequence can drive them. They are used only by the music override path;
+// the original auto/manual patterns above are left untouched.
+
+static void musicRainbow(uint8_t bpm, uint8_t hue, uint8_t bri, bool reverse) {
+    // Rotate the rainbow start hue at the requested tempo.
+    uint8_t startHue = hue + beat8(bpm);
+    uint8_t deltaHue = reverse ? (uint8_t)(256 - 30) : 30;
+    fill_rainbow(ledsMap1, NUM_LEDS_MAP1, startHue, deltaHue);
+    map1Mapper();
+    FastLED.setBrightness(bri);
+}
+
+static void musicConfetti(uint8_t bpm, uint8_t hue, uint8_t bri, bool /*reverse*/) {
+    // Higher tempo fades sparkles faster.
+    fadeToBlackBy(anim, NUM_ANIM_LEDS, (uint8_t)(6 + (bpm / 16)));
+    int pos = random8(NUM_ANIM_LEDS);
+    anim[pos] += CHSV(hue + random8(48), 200, 255);
+    FastLED.setBrightness(bri);
+}
+
+static void musicVortex(uint8_t bpm, uint8_t hue, uint8_t bri, bool reverse) {
+    fadeToBlackBy(anim, NUM_ANIM_LEDS, 20);
+
+    const uint8_t minV = 0;
+    const uint8_t maxV = 200;
+    const uint8_t colorAmplitude = 50;
+
+    uint8_t modeHueDes1 = sbeatsin8(10, hue, hue + colorAmplitude, 0);
+    uint8_t modeHueDes2 = sbeatsin8(10, hue, hue + colorAmplitude, 60);
+    uint8_t modeHueDes3 = sbeatsin8(10, hue, hue + colorAmplitude, 120);
+
+    const uint8_t OFFS[9] = { 0, 28, 56, 84, 112, 140, 168, 196, 224 };
+
+    for (uint8_t i = 0; i < 9; i++) {
+        uint8_t idx = reverse ? i : (uint8_t)(8 - i);
+        uint8_t briO = sbeatsin8(bpm, minV, maxV, OFFS[idx]);
+        uint8_t briM = sbeatsin8(bpm, minV, maxV, OFFS[idx] + 56);
+        uint8_t briI = sbeatsin8(bpm, minV, maxV, OFFS[idx] + 112);
+        if (briO < ZERO_CLAMP) briO = 0;
+        if (briM < ZERO_CLAMP) briM = 0;
+        if (briI < ZERO_CLAMP) briI = 0;
+        anim[i]     = CHSV(modeHueDes1, 255, briO);
+        anim[i + 9] = CHSV(modeHueDes2, 255, briM);
+        if ((i + 19) != 27)
+            anim[i + 19] = CHSV(modeHueDes3, 255, briI);
+        else
+            anim[18] = CHSV(modeHueDes3, 255, briI);
+    }
+    FastLED.setBrightness(bri);
+}
+
+static void musicPortal(uint8_t bpm, uint8_t hue, uint8_t bri, bool reverse) {
+    const uint8_t segLen = NUM_ANIM_LEDS / 3;
+
+    uint8_t modeHue1 = sbeatsin8(15, hue, hue + 50, 0);
+    uint8_t modeHue2 = sbeatsin8(15, hue, hue + 50, 85);
+    uint8_t modeHue3 = sbeatsin8(15, hue, hue + 50, 170);
+
+    // Reverse swaps the direction the pulse travels across the three segments.
+    uint8_t ph0 = reverse ? 170 : 0;
+    uint8_t ph1 = 85;
+    uint8_t ph2 = reverse ? 0 : 170;
+
+    uint8_t b0 = sbeatsin8(bpm, 0, 255, ph0);
+    uint8_t b1 = sbeatsin8(bpm, 0, 255, ph1);
+    uint8_t b2 = sbeatsin8(bpm, 0, 255, ph2);
+
+    if (b0 < ZERO_CLAMP) b0 = 0;
+    if (b1 < ZERO_CLAMP) b1 = 0;
+    if (b2 < ZERO_CLAMP) b2 = 0;
+
+    fill_solid(&anim[0],          segLen, CHSV(modeHue1, 255, b0));
+    fill_solid(&anim[segLen],     segLen, CHSV(modeHue2, 255, b1));
+    fill_solid(&anim[segLen * 2], segLen, CHSV(modeHue3, 255, b2));
+    FastLED.setBrightness(bri);
+}
+
+static void musicWings(uint8_t bpm, uint8_t hue, uint8_t bri, bool reverse) {
+    fadeToBlackBy(anim, NUM_ANIM_LEDS, 10);
+
+    const uint8_t colorVariance = 50;
+    uint8_t HueRing1 = sbeatsin8(10, hue, hue + colorVariance, 0);
+    uint8_t HueRing2 = sbeatsin8(10, hue, hue + colorVariance, 60);
+    uint8_t HueRing3 = sbeatsin8(10, hue, hue + colorVariance, 120);
+    uint8_t ringsSaturation = 255;
+
+    int calcPos = beatcubic8(bpm, 0, 4, (uint32_t)g_engine_timebase);
+    if (reverse) calcPos = 4 - calcPos;
+
+    int pos11 = 4 - calcPos;
+    anim[pos11] = CHSV(HueRing1, ringsSaturation, 255);
+    int pos12 = 4 + calcPos;
+    if (pos12 != 4) anim[pos12] = CHSV(HueRing1, ringsSaturation, 255);
+    int pos21 = 13 - calcPos;
+    anim[pos21] = CHSV(HueRing2, ringsSaturation, 255);
+    int pos22 = 27 - pos21;
+    if (pos22 != 18) anim[pos22] = CHSV(HueRing2, ringsSaturation, 255);
+    int pos31 = 22 - calcPos;
+    anim[pos31] = CHSV(HueRing3, ringsSaturation, 255);
+    int pos32 = 44 - pos31;
+    if (pos32 != 22) anim[pos32] = CHSV(HueRing3, ringsSaturation, 255);
+    FastLED.setBrightness(bri);
+}
+
+static void musicSinelon(uint8_t bpm, uint8_t hue, uint8_t bri, bool reverse) {
+    fadeToBlackBy(anim, NUM_ANIM_LEDS, 20);
+
+    uint8_t vpos = sbeatsin8((accum88)bpm, 0, SINELON_TOTAL_VCOLS - 1);
+    if (reverse) vpos = (uint8_t)((SINELON_TOTAL_VCOLS - 1) - vpos);
+
+    int16_t col = (int16_t)vpos - (int16_t)SINELON_POS_SHIFT;
+    if (col >= 0 && col < SINELON_NUM_VCOLS) {
+        CRGB color = CHSV(hue, 220, 255);
+        for (uint8_t i = 0; i < 5; i++) {
+            int8_t p = SINELON_VCOLS[col][i];
+            if (p >= 0) anim[p] += color;
+        }
+    }
+    FastLED.setBrightness(bri);
+}
+
+// Render the currently configured music override base for one frame.
+static void musicRenderBase() {
+    const bool reverse = (s_music_ov_direction != 0);
+    switch (s_music_ov_base) {
+        case LED_BASE_CONFETTI:
+            musicConfetti(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+        case LED_BASE_VORTEX:
+            musicVortex(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+        case LED_BASE_PORTAL:
+            musicPortal(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+        case LED_BASE_WINGS:
+            musicWings(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+        case LED_BASE_SINELON:
+            musicSinelon(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+        case LED_BASE_RAINBOW:
+        default:
+            musicRainbow(s_music_ov_bpm, s_music_ov_hue, s_music_ov_brightness, reverse);
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -541,8 +707,10 @@ void led_engine_loop() {
     gHueModifier = (uint8_t)((now - g_engine_timebase) / 15);
 
     // Auto-mode pattern cycling (master only). Followers receive the new index
-    // over BLE, so they must not cycle independently.
-    if (ORCHESTRA_ROLE == OrchestraRole::Master && !g_white_mode && !g_manual_mode_active) {
+    // over BLE, so they must not cycle independently. Frozen while the music
+    // override owns the LEDs.
+    if (ORCHESTRA_ROLE == OrchestraRole::Master && !g_white_mode &&
+        !g_manual_mode_active && !s_music_override_active) {
         if (now - s_last_auto_cycle_ms >= (AUTO_CYCLE_INTERVAL_S * 1000UL)) {
             s_last_auto_cycle_ms = now;
             if (NUM_AUTO_PATTERNS > 0) {
@@ -559,7 +727,10 @@ void led_engine_loop() {
     digitalWrite(OUTPUT_PIN, g_output_state ? HIGH : LOW);
 
     if (s_led_power_on) {
-        if (g_white_mode) {
+        if (s_music_override_active) {
+            // Music sequence override: top priority over auto/manual/white.
+            musicRenderBase();
+        } else if (g_white_mode) {
             // Solid white mode
             fill_solid(anim, NUM_ANIM_LEDS, CRGB::White);
             FastLED.setBrightness(LED_BRIGHTNESS_WHITE);
@@ -648,6 +819,26 @@ void led_engine_set_white_mode(bool enable) {
 
 bool led_engine_is_white_mode(void) {
     return g_white_mode;
+}
+
+void led_engine_music_set_override(uint8_t base, uint8_t bpm, uint8_t brightness,
+                                   uint8_t hue, uint8_t palette_id,
+                                   uint8_t direction) {
+    s_music_ov_base       = (base < LED_BASE_COUNT) ? base : (uint8_t)LED_BASE_RAINBOW;
+    s_music_ov_bpm        = (bpm == 0) ? 1 : bpm;  // beat functions need a non-zero tempo
+    s_music_ov_brightness = brightness;
+    s_music_ov_hue        = hue;
+    s_music_ov_palette    = palette_id;
+    s_music_ov_direction  = direction;
+    s_music_override_active = true;
+}
+
+void led_engine_music_clear(void) {
+    s_music_override_active = false;
+}
+
+bool led_engine_music_is_active(void) {
+    return s_music_override_active;
 }
 
 // Followers call this with the master's advertised timestamp to align their

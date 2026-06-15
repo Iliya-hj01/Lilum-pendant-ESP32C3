@@ -11,6 +11,7 @@
 #include "orchestra_shared_config.h"
 #include "logging_config.h"
 #include "nvs_flash.h"
+#include "music_playback.h"
 
 static const char *TAG = "MAIN";
 uint8_t animationNumber = 0; // Global variable for animation selection
@@ -42,14 +43,19 @@ void ledTask(void *pvParameter) {
 
     led_engine_setup();
     while (1) {
-        // Check for double-dip gesture → toggle white mode
-        if (imu_gesture_double_dip()) {
+        // Check for double-dip gesture → toggle white mode. Suppressed while a
+        // music sequence owns the LEDs so phone-driven playback isn't disturbed.
+        if (!led_engine_music_is_active() && imu_gesture_double_dip()) {
             if (led_engine_is_white_mode()) {
                 gesture_exit_white_mode();
             } else {
                 gesture_enter_white_mode();
             }
         }
+
+        // Advance the music sequence (no-op unless the phone has entered
+        // sequence playback mode) before rendering the frame.
+        music_playback_tick();
 
         led_engine_loop();
         xTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(16));
@@ -152,6 +158,9 @@ extern "C" void app_main(void) {
 
     ESP_LOGI(TAG, "Initialising Battery Service (IP5306)");
     battery_service_init();
+
+    ESP_LOGI(TAG, "Initialising Music Playback scheduler");
+    music_playback_init();
 
     ESP_LOGI(TAG, "Starting LED Task");
     xTaskCreate(ledTask, // Task function

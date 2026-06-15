@@ -33,6 +33,7 @@ void orchestra_ble_deinit(void);
 #include "orchestra_payload.h"
 #include "led_engine.h"
 #include "mic_service.h"
+#include "music_playback.h"
 
 static const char *TAG = "BLE";
 
@@ -139,7 +140,24 @@ static const ble_uuid128_t chr_uuid = {
       0x78, 0x56, 0x34, 0x12 }
 };
 
+// Music sequence control characteristic (written by the phone). Payload:
+//   [opcode(1), song_id(2, little-endian), song_ms(4, little-endian)]
+// EXIT may be sent as just the 1-byte opcode.
+static const ble_uuid128_t seq_chr_uuid = {
+    { BLE_UUID_TYPE_128 },
+    { 0xad, 0x90, 0x78, 0x56,
+      0x34, 0x12, 0x34, 0x12,
+      0x34, 0x12, 0x34, 0x12,
+      0x78, 0x56, 0x34, 0x12 }
+};
+
+// Music sequence control opcodes.
+#define SEQ_OP_ENTER        1   // [op, song_id, song_ms] enter sequence playback mode
+#define SEQ_OP_UPDATE_TIME  2   // [op, song_id, song_ms] report current song position
+#define SEQ_OP_EXIT         3   // [op] leave sequence playback mode
+
 static uint16_t mode_chr_handle;
+static uint16_t seq_chr_handle;
 static uint8_t own_addr_type;
 static SemaphoreHandle_t ble_host_stopped_sem = NULL;  // Signalled by host task just before it exits
 
@@ -152,6 +170,11 @@ static int mode_chr_access(uint16_t conn_handle,
                            uint16_t attr_handle,
                            struct ble_gatt_access_ctxt *ctxt,
                            void *arg);
+// Implements GATT characteristic write access for music sequence control.
+static int seq_chr_access(uint16_t conn_handle,
+                          uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt,
+                          void *arg);
 static void ble_app_on_sync(void); // Runs when the BLE host is synchronized and ready to begin advertising.
 static void ble_app_on_reset(int reason); // Logs BLE host reset reasons for diagnostics.
 static void ble_host_task(void *param); // NimBLE host task entry point that runs the BLE host loop.
@@ -177,6 +200,15 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
                 .min_key_size = 0,
                 .val_handle = &mode_chr_handle,
+            },
+            {
+                .uuid = &seq_chr_uuid.u,
+                .access_cb = seq_chr_access,
+                .arg = NULL,
+                .descriptors = NULL,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+                .min_key_size = 0,
+                .val_handle = &seq_chr_handle,
             },
             {0} // end of characteristics
         },
@@ -340,6 +372,82 @@ static int mode_chr_access(uint16_t conn_handle,
     }
 }
 
+static int seq_chr_access(uint16_t conn_handle,
+                          uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt,
+                          void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    // Reset inactivity timer on any GATT access
+    gatt_inactivity_timer_reset();
+
+    switch (ctxt->op) {
+        case BLE_GATT_ACCESS_OP_READ_CHR: {
+            uint8_t active = music_playback_is_active() ? 1u : 0u;
+            int rc = os_mbuf_append(ctxt->om, &active, sizeof(active));
+            if (rc != 0) {
+                return BLE_ATT_ERR_INSUFFICIENT_RES;
+            }
+            return 0;
+        }
+
+        case BLE_GATT_ACCESS_OP_WRITE_CHR: {
+            if (ORCHESTRA_ROLE != OrchestraRole::Master) {
+                return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+            }
+
+            uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+            uint8_t buf[7] = {0};
+            if (len == 0 || len > sizeof(buf)) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+
+            uint16_t out_len = 0;
+            int rc = ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &out_len);
+            if (rc != 0 || out_len != len) {
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+
+            const uint8_t op = buf[0];
+            switch (op) {
+                case SEQ_OP_ENTER:
+                case SEQ_OP_UPDATE_TIME: {
+                    if (len != 7) {
+                        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+                    }
+                    uint16_t song_id = (uint16_t)(buf[1] | ((uint16_t)buf[2] << 8));
+                    uint32_t song_ms = (uint32_t)buf[3]
+                                     | ((uint32_t)buf[4] << 8)
+                                     | ((uint32_t)buf[5] << 16)
+                                     | ((uint32_t)buf[6] << 24);
+                    if (op == SEQ_OP_ENTER) {
+                        music_playback_enter(song_id);
+                    } else {
+                        music_playback_update_time(song_id, song_ms);
+                    }
+                    ESP_LOGI(TAG, "Seq op=%u song=%u ms=%lu", op, song_id,
+                             static_cast<unsigned long>(song_ms));
+                    return 0;
+                }
+
+                case SEQ_OP_EXIT:
+                    music_playback_exit();
+                    ESP_LOGI(TAG, "Seq exit");
+                    return 0;
+
+                default:
+                    return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+        }
+
+        default:
+            return BLE_ATT_ERR_UNLIKELY;
+    }
+}
+
 static int ble_gap_event(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
@@ -422,6 +530,9 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISCONNECT:
             ble_connected = false;
             ESP_LOGI(TAG, "BLE disconnected; reason=%d", event->disconnect.reason);
+            // The phone drives sequence playback; ending the connection leaves
+            // music mode so normal animations resume.
+            music_playback_exit();
             if (gatt_inactivity_timer) {
                 xTimerStop(gatt_inactivity_timer, 0);
             }

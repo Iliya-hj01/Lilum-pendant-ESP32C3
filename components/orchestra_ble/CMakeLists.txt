@@ -6,6 +6,7 @@ idf_component_register(
         "include"
         "../../include"
         "../../lib/led_engine"
+        "../../lib/music_playback"
     REQUIRES
         bt
         mic_service

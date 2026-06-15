@@ -14,6 +14,18 @@
 extern "C" {
 #endif
 
+// Animation bases that can be driven by the music sequence override. The values
+// are stable identifiers referenced by sequence data (see sequences.h).
+typedef enum {
+    LED_BASE_RAINBOW  = 0,  // rainbow color sweep (rainbowMap1 family)
+    LED_BASE_CONFETTI = 1,  // random sparkle
+    LED_BASE_VORTEX   = 2,  // spinning vortex rings
+    LED_BASE_PORTAL   = 3,  // pulsing segments
+    LED_BASE_WINGS    = 4,  // symmetric sweeping dots
+    LED_BASE_SINELON  = 5,  // single dot sweep
+    LED_BASE_COUNT          // number of bases
+} led_base_t;
+
 void led_engine_setup(void);
 void led_engine_loop(void);
 uint8_t led_engine_get_num_auto_patterns(void);
@@ -34,6 +46,31 @@ void led_engine_apply_master_time(uint32_t master_time_ms);
 /// animations (e.g. mSinelon) use the master's microphone-derived tempo and
 /// volume instead of their own. The master ignores this and uses its local mic.
 void led_engine_apply_music(uint8_t bpm, uint8_t volume);
+
+// ---------------------------------------------------------------------------
+// Music sequence override
+// ---------------------------------------------------------------------------
+// When active, the override takes top priority over auto/manual/white modes and
+// renders a single base animation with externally supplied parameters. The
+// music_playback scheduler drives this from the song timeline; clearing it
+// returns the engine to its normal behavior.
+
+/// Activate (or update) the music override with the given parameters.
+///   base       : animation base (led_base_t)
+///   bpm        : tempo for the base's primary motion
+///   brightness : output brightness 0..255 (0 = LEDs effectively off)
+///   hue        : base color hue 0..255
+///   palette_id : palette selector (forward-looking; hue is primary)
+///   direction  : 0 = forward, 1 = reverse
+void led_engine_music_set_override(uint8_t base, uint8_t bpm, uint8_t brightness,
+                                   uint8_t hue, uint8_t palette_id,
+                                   uint8_t direction);
+
+/// Deactivate the music override and resume normal animation modes.
+void led_engine_music_clear(void);
+
+/// Returns true while the music override is active.
+bool led_engine_music_is_active(void);
 
 #ifdef __cplusplus
 }
